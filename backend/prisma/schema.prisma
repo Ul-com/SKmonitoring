@@ -1,0 +1,411 @@
+// ============================================================================
+// SKmonitoring — универсальная модель Node -> Device -> Driver.
+// Новый производитель добавляется новым Driver-плагином без изменения схемы.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------------------------------------------
+// Пользователи и доступ
+// ------------------------------------------------------------------
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  passwordHash  String
+  fullName      String
+  isActive      Boolean  @default(true)
+  isSuperAdmin  Boolean  @default(false) // технический bootstrap-админ, обходит проверки прав
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  roles         UserRole[]
+  nodeAccess    NodeAccess[]
+  refreshTokens RefreshToken[]
+  auditLogs     AuditLog[]
+  acknowledgedAlerts Alert[] @relation("AlertAcknowledgedBy")
+  resolvedAlerts     Alert[] @relation("AlertResolvedBy")
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id          String    @id @default(uuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash   String    @unique
+  userAgent   String?
+  ip          String?
+  expiresAt   DateTime
+  revokedAt   DateTime?
+  replacedBy  String?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model Role {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  description String?
+  isSystem    Boolean  @default(false) // системные роли (Admin/Operator/Viewer) нельзя удалить
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  users       UserRole[]
+  permissions RolePermission[]
+
+  @@map("roles")
+}
+
+model UserRole {
+  userId String
+  roleId String
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+// Атомарные права вида "nodes.view", "devices.control.climate", "users.manage"
+model Permission {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  description String?
+
+  roles RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+// Точечный доступ пользователя к конкретному узлу (объекту), поверх ролевых прав.
+model NodeAccess {
+  id         String   @id @default(uuid())
+  userId     String
+  nodeId     String
+  canView    Boolean  @default(true)
+  canControl Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  node Node @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, nodeId])
+  @@map("node_access")
+}
+
+// ------------------------------------------------------------------
+// Узлы связи и визуальная схема помещения
+// ------------------------------------------------------------------
+
+enum NodeStatus {
+  ONLINE
+  OFFLINE
+  WARNING
+  ALARM
+  UNKNOWN
+}
+
+model Node {
+  id          String     @id @default(uuid())
+  code        String     @unique // короткий человекочитаемый идентификатор узла
+  name        String
+  description String?
+  address     String?
+  latitude    Float?
+  longitude   Float?
+  status      NodeStatus @default(UNKNOWN)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  devices    Device[]
+  layout     Layout?
+  nodeAccess NodeAccess[]
+  alerts     Alert[]
+
+  @@map("nodes")
+}
+
+// План помещения узла с расставленными иконками оборудования
+model Layout {
+  id        String   @id @default(uuid())
+  nodeId    String   @unique
+  imageUrl  String
+  width     Int
+  height    Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  node      Node                    @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+  positions LayoutDevicePosition[]
+
+  @@map("layouts")
+}
+
+model LayoutDevicePosition {
+  id       String @id @default(uuid())
+  layoutId String
+  deviceId String @unique // одно устройство — одна точка на схеме
+  x        Float
+  y        Float
+  rotation Float  @default(0)
+
+  layout Layout @relation(fields: [layoutId], references: [id], onDelete: Cascade)
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@map("layout_device_positions")
+}
+
+// ------------------------------------------------------------------
+// Устройства, типы устройств и драйверы (плагины производителей)
+// ------------------------------------------------------------------
+
+enum DeviceCategory {
+  CLIMATE // кондиционеры, обогреватели
+  POWER // генераторы, ИБП, вводы питания
+  CAMERA
+  SENSOR // температура, влажность, вскрытие двери и т.п.
+  NETWORK_MONITOR // NetPing и аналоги
+  RELAY
+  OTHER
+}
+
+// Тип устройства безотносительно производителя, напр. "air_conditioner", "generator"
+model DeviceType {
+  id       String         @id @default(uuid())
+  key      String         @unique
+  name     String
+  category DeviceCategory
+  icon     String?
+
+  devices    Device[]
+  drivers    DriverDeviceType[]
+  alertRules AlertRule[]
+
+  @@map("device_types")
+}
+
+// Драйвер — интеграция с конкретным протоколом/производителем.
+// Новый производитель = новая запись + новая папка backend/src/drivers/<key>, без миграций.
+model Driver {
+  id           String   @id @default(uuid())
+  key          String   @unique // "netping", "midea", "datakom", "onvif", ...
+  name         String
+  vendor       String?
+  description  String?
+  configSchema Json // JSON Schema параметров подключения для конфигуратора
+  isEnabled    Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  supportedTypes DriverDeviceType[]
+  devices        Device[]
+
+  @@map("drivers")
+}
+
+// Многие-ко-многим: драйвер может поддерживать несколько типов устройств
+// (напр. один ONVIF-драйвер обслуживает и камеры, и энкодеры).
+model DriverDeviceType {
+  driverId     String
+  deviceTypeId String
+  driver       Driver     @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  deviceType   DeviceType @relation(fields: [deviceTypeId], references: [id], onDelete: Cascade)
+
+  @@id([driverId, deviceTypeId])
+  @@map("driver_device_types")
+}
+
+enum DeviceStatus {
+  ONLINE
+  OFFLINE
+  ERROR
+  UNKNOWN
+}
+
+model Device {
+  id           String       @id @default(uuid())
+  nodeId       String
+  deviceTypeId String
+  driverId     String
+  name         String
+  status       DeviceStatus @default(UNKNOWN)
+  connection   Json // параметры подключения (ip, port, credentials-ref и т.п.), по configSchema драйвера
+  state        Json? // последнее известное состояние/показания (быстрый снимок для дашборда)
+  lastSeenAt   DateTime?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  node        Node                   @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+  deviceType  DeviceType             @relation(fields: [deviceTypeId], references: [id])
+  driver      Driver                 @relation(fields: [driverId], references: [id])
+  metrics     DeviceMetric[]
+  alerts      Alert[]
+  alertRules  AlertRule[]
+  layoutPos   LayoutDevicePosition?
+
+  @@index([nodeId])
+  @@map("devices")
+}
+
+// Историческая телеметрия (для графиков и истории изменений)
+model DeviceMetric {
+  id         BigInt   @id @default(autoincrement())
+  deviceId   String
+  metricKey  String // "temperature", "humidity", "power_state", "rpm", ...
+  valueNum   Float?
+  valueText  String?
+  valueBool  Boolean?
+  unit       String?
+  recordedAt DateTime @default(now())
+
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, metricKey, recordedAt])
+  @@map("device_metrics")
+}
+
+// ------------------------------------------------------------------
+// Аварии и уведомления
+// ------------------------------------------------------------------
+
+enum AlertSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum AlertStatus {
+  ACTIVE
+  ACKNOWLEDGED
+  RESOLVED
+}
+
+enum AlertOperator {
+  GT
+  GTE
+  LT
+  LTE
+  EQ
+  NEQ
+}
+
+// Порог, при нарушении которого возникает авария. Задаётся либо на уровне типа
+// устройства (действует по умолчанию для всех устройств этого типа), либо на
+// конкретном устройстве (переопределяет дефолт для этой же метрики).
+model AlertRule {
+  id           String        @id @default(uuid())
+  deviceTypeId String?
+  deviceId     String?
+  metricKey    String // напр. "temperature", соответствует ключу метрики устройства
+  operator     AlertOperator
+  threshold    Float
+  severity     AlertSeverity @default(WARNING)
+  message      String // может содержать {value} и {threshold}
+  isEnabled    Boolean       @default(true)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  deviceType DeviceType? @relation(fields: [deviceTypeId], references: [id], onDelete: Cascade)
+  device     Device?     @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceTypeId, metricKey])
+  @@index([deviceId, metricKey])
+  @@map("alert_rules")
+}
+
+model Alert {
+  id             String        @id @default(uuid())
+  nodeId         String
+  deviceId       String?
+  severity       AlertSeverity
+  status         AlertStatus   @default(ACTIVE)
+  key            String // машиночитаемый тип аварии, напр. "temperature.high"
+  message        String
+  metadata       Json?
+  triggeredAt    DateTime      @default(now())
+  acknowledgedAt DateTime?
+  acknowledgedById String?
+  resolvedAt     DateTime?
+  resolvedById   String?
+
+  node           Node   @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+  device         Device? @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  acknowledgedBy User?  @relation("AlertAcknowledgedBy", fields: [acknowledgedById], references: [id])
+  resolvedBy     User?  @relation("AlertResolvedBy", fields: [resolvedById], references: [id])
+
+  @@index([nodeId, status])
+  @@map("alerts")
+}
+
+enum NotificationChannelType {
+  EMAIL
+  TELEGRAM
+  WEBHOOK
+}
+
+model NotificationChannel {
+  id        String                   @id @default(uuid())
+  type      NotificationChannelType
+  name      String
+  config    Json // адрес/токен/webhook-url и т.п.
+  isEnabled Boolean                  @default(true)
+  createdAt DateTime                 @default(now())
+
+  rules NotificationRule[]
+
+  @@map("notification_channels")
+}
+
+model NotificationRule {
+  id            String        @id @default(uuid())
+  channelId     String
+  minSeverity   AlertSeverity @default(WARNING)
+  nodeId        String? // null = все узлы
+  isEnabled     Boolean       @default(true)
+
+  channel NotificationChannel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@map("notification_rules")
+}
+
+// ------------------------------------------------------------------
+// Журнал действий пользователей
+// ------------------------------------------------------------------
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  userId     String?
+  action     String // "device.control", "user.login", "node.create", ...
+  entityType String?
+  entityId   String?
+  details    Json?
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
